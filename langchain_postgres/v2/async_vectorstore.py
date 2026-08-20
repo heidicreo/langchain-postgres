@@ -1224,11 +1224,18 @@ class AsyncPGVectorStore(VectorStore):
                 f"{field}"
             )
 
-        # Allow [a-zA-Z0-9_], disallow $ for now until we support escape characters
-        if not (
-            field.isidentifier()
-            or all(field_split.isidentifier() for field_split in field.split("."))
-        ):
+        known_columns = {
+            *self.metadata_columns,
+            self.id_column,
+            self.content_column,
+            self.embedding_column,
+        }
+        is_column = field in known_columns
+        is_json_path = all(
+            field_split.isidentifier() for field_split in field.split(".")
+        )
+        # Allow column name or json path
+        if not is_column and not is_json_path:
             raise ValueError(
                 f"Invalid field name: {field}. Expected a valid identifier."
             )
@@ -1282,21 +1289,25 @@ class AsyncPGVectorStore(VectorStore):
                 raise ValueError(f"Unsupported type: {filter_value_type}")
             if postgres_type != "TEXT" and operator != "$exists":
                 field_selector = f"({field_selector})::{postgres_type}"
+        else:
+            field_selector = self.engine.dialect.identifier_preparer.quote_identifier(
+                field_selector
+            )
 
         suffix_id = str(uuid.uuid4()).split("-")[0]
         if operator in COMPARISONS_TO_NATIVE:
             # Then we implement an equality filter
             # native is trusted input
             native = COMPARISONS_TO_NATIVE[operator]
-            param_name = f"{field_param_prefix}_{suffix_id}"
+            param_name = f"filter_{suffix_id}"
             return f"{field_selector} {native} :{param_name}", {
                 f"{param_name}": filter_value
             }
         elif operator == "$between":
             # Use AND with two comparisons
             low, high = filter_value
-            low_param_name = f"{field_param_prefix}_low_{suffix_id}"
-            high_param_name = f"{field_param_prefix}_high_{suffix_id}"
+            low_param_name = f"filter_low_{suffix_id}"
+            high_param_name = f"filter_high_{suffix_id}"
             return (
                 f"({field_selector} BETWEEN :{low_param_name} AND :{high_param_name})",
                 {
@@ -1316,7 +1327,7 @@ class AsyncPGVectorStore(VectorStore):
                     raise NotImplementedError(
                         f"Unsupported type: {type(val)} for value: {val}"
                     )
-            param_name = f"{field_param_prefix}_{operator.replace('$', '')}_{suffix_id}"
+            param_name = f"filter_{operator.replace('$', '')}_{suffix_id}"
             if operator == "$in":
                 return f"{field_selector} = ANY(:{param_name})", {
                     f"{param_name}": filter_value
@@ -1327,7 +1338,7 @@ class AsyncPGVectorStore(VectorStore):
                 }
 
         elif operator in {"$like", "$ilike"}:
-            param_name = f"{field_param_prefix}_{operator.replace('$', '')}_{suffix_id}"
+            param_name = f"filter_{operator.replace('$', '')}_{suffix_id}"
             if operator == "$like":
                 return f"({field_selector} LIKE :{param_name})", {
                     f"{param_name}": filter_value
