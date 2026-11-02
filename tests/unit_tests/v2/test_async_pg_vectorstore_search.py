@@ -30,6 +30,9 @@ CUSTOM_FILTER_TABLE = "custom_filter" + str(uuid.uuid4()).replace("-", "_")
 CUSTOM_METADATA_JSON_TABLE = "custom_metadata_json" + str(uuid.uuid4()).replace(
     "-", "_"
 )
+UPPERCASE_METADATA_COLUMN_TABLE = "uppercase_metadata" + str(uuid.uuid4()).replace(
+    "-", "_"
+)
 VECTOR_SIZE = 768
 sync_method_exception_str = "Sync methods are not implemented for AsyncPGVectorStore. Use PGVectorStore interface instead."
 
@@ -50,6 +53,37 @@ embeddings = [embeddings_service.embed_query("foo") for i in range(len(texts))]
 
 filter_docs = [
     Document(page_content=texts[i], metadata=METADATAS[i]) for i in range(len(texts))
+]
+uppercase_metadata_docs = [
+    Document(
+        page_content="FAQ",
+        metadata={
+            "DocumentType": "faq",
+            "document-type": "knowledge-base",
+            "(Тип) документа": "reference",
+            "café": "français",
+            "データ": "日本",
+            "json_key": "faq",
+        },
+    ),
+    Document(
+        page_content="Guide",
+        metadata={
+            "DocumentType": "guide",
+            "document-type": "how-to",
+            "(Тип) документа": "tutorial",
+            "café": "français",
+            "データ": "アメリカ",
+            "json_key": "guide",
+        },
+    ),
+]
+SPECIAL_CHARS_FILTERING_TEST_CASES = [
+    ({"DocumentType": "faq"}, ["FAQ"]),
+    ({"document-type": {"$eq": "how-to"}}, ["Guide"]),
+    ({"(Тип) документа": {"$in": ["reference"]}}, ["FAQ"]),
+    ({"café": {"$like": "fran%"}}, ["FAQ", "Guide"]),
+    ({"データ": {"$ne": "アメリカ"}}, ["FAQ"]),
 ]
 # Documents designed for hybrid search testing
 hybrid_docs_content = {
@@ -91,6 +125,7 @@ class TestVectorStoreSearch:
         await engine.adrop_table(DEFAULT_TABLE)
         await engine.adrop_table(CUSTOM_TABLE)
         await engine.adrop_table(CUSTOM_FILTER_TABLE)
+        await engine.adrop_table(UPPERCASE_METADATA_COLUMN_TABLE)
         await engine.adrop_table(HYBRID_SEARCH_TABLE1)
         await engine.adrop_table(HYBRID_SEARCH_TABLE2)
         await engine.close()
@@ -237,6 +272,38 @@ class TestVectorStoreSearch:
         )
         await vs_metadata_json.aadd_documents(filter_docs, ids=ids)
         yield vs_metadata_json
+
+    @pytest_asyncio.fixture(scope="class")
+    async def vs_special_chars_columns(
+        self, engine: PGEngine
+    ) -> AsyncIterator[AsyncPGVectorStore]:
+        await engine._ainit_vectorstore_table(
+            UPPERCASE_METADATA_COLUMN_TABLE,
+            VECTOR_SIZE,
+            metadata_columns=[
+                Column("DocumentType", "TEXT"),
+                Column("document-type", "TEXT"),
+                Column("(Тип) документа", "TEXT"),
+                Column("café", "TEXT"),
+                Column("データ", "TEXT"),
+            ],
+            metadata_json_column="metadata_json",
+        )
+        vectorstore = await AsyncPGVectorStore.create(
+            engine,
+            embedding_service=embeddings_service,
+            table_name=UPPERCASE_METADATA_COLUMN_TABLE,
+            metadata_columns=[
+                "DocumentType",
+                "document-type",
+                "(Тип) документа",
+                "café",
+                "データ",
+            ],
+            metadata_json_column="metadata_json",
+        )
+        await vectorstore.aadd_documents(uppercase_metadata_docs)
+        yield vectorstore
 
     async def test_asimilarity_search_score(self, vs: AsyncPGVectorStore) -> None:
         results = await vs.asimilarity_search_with_score("foo")
@@ -392,6 +459,29 @@ class TestVectorStoreSearch:
             "meow", k=5, filter=test_filter
         )
         assert [doc.metadata["code"] for doc in docs] == expected_ids, test_filter
+
+    @pytest.mark.parametrize(
+        "test_filter, expected_content", SPECIAL_CHARS_FILTERING_TEST_CASES
+    )
+    async def test_vectorstore_with_special_character_metadata_columns(
+        self,
+        vs_special_chars_columns: AsyncPGVectorStore,
+        test_filter: dict,
+        expected_content: list[str],
+    ) -> None:
+        docs = await vs_special_chars_columns.asimilarity_search(
+            "FAQ", k=2, filter=test_filter
+        )
+
+        assert [doc.page_content for doc in docs] == expected_content, test_filter
+
+    async def test_vectorstore_rejects_unknown_special_character_filter_field(
+        self, vs_special_chars_columns: AsyncPGVectorStore
+    ) -> None:
+        with pytest.raises(ValueError, match="Invalid field name: unknown-field"):
+            await vs_special_chars_columns.asimilarity_search(
+                "FAQ", k=2, filter={"unknown-field": "faq"}
+            )
 
     async def test_async_vectorstore_get_ids(
         self, vs_custom_filter: AsyncPGVectorStore
